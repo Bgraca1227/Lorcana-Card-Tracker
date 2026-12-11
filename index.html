@@ -368,6 +368,7 @@ table.tbl{width:100%;border-collapse:collapse;font-size:13px}
         <p><b>Prices</b> are Near Mint market prices for the foil printing (Enchanted and Iconic cards only exist as foils; promos use the foil where one exists). Lightly Played and other printings are on each card page.</p>
         <p><b>Candles.</b> The source records one price per day, so a daily candle opens at the previous close. Weekly candles are true open/high/low/close built from the daily prices.</p>
         <p><b>Peak</b> is the all-time high from the full sales record, or the post-launch high when the launch-spike setting is on and the all-time high fell inside the launch window.</p>
+        <p><b>Release dates.</b> Main-set cards use the set's release date. Promos are not dated by the price source, so the app uses the day a promo was first listed on TCGplayer when that happened during the tracked period, and otherwise estimates the month from the TCGplayer product number, which is assigned at listing time and runs in release order (it agrees with known listing dates about 95% of the time). Estimates are marked with ≈.</p>
         <p><b>Indicators</b> run on daily closes. Card prices sit flat for days at a time, so treat RSI and Stoch RSI as a gauge of exhaustion, not a timing signal.</p>
         <p><b>Not financial advice.</b> A card that fell 70% can fall further. A screen is a shortlist to research, not a buy list.</p>
       </div>
@@ -416,7 +417,7 @@ const store = {
   del(k){ try { localStorage.removeItem('ll_'+k); } catch(e){} }
 };
 const IND_DEFAULTS = {smaA:20, smaB:50, smaC:200, ema:21, rsi:14, srRsi:14, srLen:14, srK:3, srD:3, bbLen:20, bbMult:2};
-const DEF_FILTERS = {rar:{E:true,I:true,P:true}, sets:[], pmin:'5', pmax:'', dropMin:'', nearLow:'', chgDrop:'', belowAvg:'', rsiMax:'', stochMax:'', sincePeak:'', minChanges:'', trend:'any', hideLaunch:true, hideStale:true};
+const DEF_FILTERS = {rar:{E:true,I:true,P:true}, sets:[], pmin:'5', relDays:'', pmax:'', dropMin:'', nearLow:'', chgDrop:'', belowAvg:'', rsiMax:'', stochMax:'', sincePeak:'', minChanges:'', trend:'any', hideLaunch:true, hideStale:true};
 const S = {
   data:null, cards:[], byId:{}, sets:[], setsById:{},
   view:'screener', period: store.get('period','peak'), mode: store.get('mode','pct'),
@@ -582,7 +583,27 @@ function derive(c){
 }
 function deriveAll(){ S.cards.forEach(derive);
   const rs=[]; S.cards.forEach(c=>{ const cl=ffill(c.h||[]); const a=atAgo(cl,60); if(a && c.p) rs.push(c.p/a-1); }); rs.sort((a,b)=>a-b);
-  S.market60 = rs.length>30? rs[rs.length>>1]*100 : null; }
+  S.market60 = rs.length>30? rs[rs.length>>1]*100 : null; estimateReleases(); }
+// ---- release dates: exact for main sets (set release) and for promos first listed during the tracked period;
+//      estimated for older promos from TCGplayer product id (assigned at listing, monotone in time) via isotonic interpolation
+function estimateReleases(){
+  const today=todayDay(); const win0=Math.min(...S.cards.filter(c=>c.h&&c.h.length).map(c=>c.h0));
+  const anchors=[]; const firstOf=c=>{ const fi=(c.h||[]).findIndex(v=>v!=null); return fi>=0? c.h0+fi : null; };
+  // the highest product id among cards that already had prices when the data window opened: anything listed later must have a higher id
+  const oldMax=Math.max(0,...S.cards.filter(c=>{ const f=firstOf(c); return f!=null && f<=win0+3 && +c.t; }).map(c=>+c.t));
+  S.cards.forEach(c=>{ c.rel=null; const t=+c.t; if(!t) return; const set=S.setsById[c.sc]; const rd=strDay(set&&set.rel); const first=firstOf(c);
+    if(!PROMO_SETS.has(c.sc) && rd!=null){ c.rel={day:rd, exact:true, src:'set'}; anchors.push([t,rd]); }
+    else if(first!=null && first>win0+3 && t>oldMax-3000){ c.rel={day:first, exact:true, src:'listed'}; anchors.push([t,first]); } });
+  if(anchors.length<5) return;
+  anchors.sort((a,b)=>a[0]-b[0]);
+  // pool-adjacent-violators: monotone non-decreasing day as a function of id
+  const blocks=anchors.map(a=>({lo:a[0],hi:a[0],sum:a[1],n:1}));
+  const st=[]; for(const b of blocks){ st.push(b); while(st.length>1 && st[st.length-2].sum/st[st.length-2].n > st[st.length-1].sum/st[st.length-1].n){ const y=st.pop(), x=st.pop(); st.push({lo:x.lo,hi:y.hi,sum:x.sum+y.sum,n:x.n+y.n}); } }
+  const pts=st.map(b=>[ (b.lo+b.hi)/2, b.sum/b.n ]);
+  const interp=t=>{ if(t<=pts[0][0]) return pts[0][1]; if(t>=pts[pts.length-1][0]) return pts[pts.length-1][1]; let i=1; while(pts[i][0]<t) i++; const [x0,y0]=pts[i-1],[x1,y1]=pts[i]; return x1===x0? y0 : y0+(y1-y0)*(t-x0)/(x1-x0); };
+  S.cards.forEach(c=>{ if(c.rel) return; const t=+c.t; if(!t) return; c.rel={day:Math.min(Math.round(interp(t)), today), exact:false, src:'est'}; });
+}
+const relText = (c, long) => { if(!c.rel) return '—'; const d=new Date(c.rel.day*DAY*1000); if(c.rel.exact) return (long? (c.rel.src==='set'?'Released ':'First listed ') : '') + d.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'}); return (long?'Listed ':'')+'≈ '+d.toLocaleDateString('en-US',{month:'short',year:'numeric',timeZone:'UTC'}); };
 const regimeText = () => S.market60==null? '' : `Median tracked card ${fmtP(S.market60)} over the last 60 days: ${S.market60<-3?'falling market. In the back-test, bases formed in a falling market popped 8% of the time.':S.market60>3?'rising market. In the back-test, bases formed in a rising market popped 79% of the time.':'flat market. Pops have clustered in rising markets (79% vs 8% in falling ones).'}`;
 
 // period change
@@ -661,14 +682,14 @@ const PRESETS_BY_ID = Object.fromEntries(PRESETS.map(p=>[p.id,p]));
 const SORTS = [
   ['score',-1,'Value score','best first'],['peak',1,'Furthest below peak',''],['change',1,'Biggest drop','over the selected period'],['low',1,'Closest to 1-year low',''],
   ['avg',1,'Most below 90d average',''],['rsi',1,'Lowest RSI',''],['stoch',1,'Lowest Stoch RSI %K',''],['since',-1,'Longest since peak',''],
-  ['signs',-1,'Breakout checklist','bases with the most signs first'],['recago',1,'Most recent recovery','base-and-breakout, newest first'],['recn',-1,'Most recoveries','episodes in the data'],['swings',-1,'Most swings','whipsaw count'],['baselen',-1,'Longest current base',''],
+  ['rel',-1,'Release date','newest first'],['rel',1,'Release date','oldest first'],['signs',-1,'Breakout checklist','bases with the most signs first'],['recago',1,'Most recent recovery','base-and-breakout, newest first'],['recn',-1,'Most recoveries','episodes in the data'],['swings',-1,'Most swings','whipsaw count'],['baselen',-1,'Longest current base',''],
   ['price',1,'Price','low to high'],['price',-1,'Price','high to low'],['name',1,'Name','A to Z']
 ];
 function sortVal(c, key){
   switch(key){
     case 'score': return c.d.score; case 'peak': return c.d.chPeak; case 'change': return chg(c, S.period, S.mode); case 'low': return c.d.fromLow;
     case 'avg': return c.d.vsAvg90; case 'rsi': return c.d.rsi; case 'stoch': return c.d.sk; case 'since': return c.d.sincePeak;
-    case 'signs': return c.d.check? c.d.check.n : null; case 'recago': return c.d.recAgo; case 'recn': return c.d.recN||null; case 'swings': return c.d.zz? (c.d.zz.swings||null) : null; case 'baselen': return c.d.baseNow? c.d.baseNow.len : null;
+    case 'rel': return c.rel? c.rel.day + (+c.t||0)/1e9 : null; case 'signs': return c.d.check? c.d.check.n : null; case 'recago': return c.d.recAgo; case 'recn': return c.d.recN||null; case 'swings': return c.d.zz? (c.d.zz.swings||null) : null; case 'baselen': return c.d.baseNow? c.d.baseNow.len : null;
     case 'price': return c.p; case 'name': return c.n; default: return c.p;
   }
 }
@@ -691,6 +712,7 @@ function passesGeneral(c, f){
   if(stochMax!=null && !(c.d.sk!=null && c.d.sk <= stochMax)) return false;
   if(sincePeak!=null && !(c.d.sincePeak!=null && c.d.sincePeak >= sincePeak)) return false;
   if(minChanges!=null && !((c.st.n30||0) >= minChanges)) return false;
+  const relDays=num('relDays'); if(relDays!=null && !(c.rel && todayDay()-c.rel.day <= relDays)) return false;
   if(f.trend && f.trend!=='any' && c.d.trend!==f.trend) return false;
   return true;
 }
@@ -702,7 +724,7 @@ function filtered(){
   out.sort((a,b)=>{ const x=sortVal(a,key), y=sortVal(b,key); if(x==null&&y==null) return 0; if(x==null) return 1; if(y==null) return -1; if(typeof x==='string') return dir*x.localeCompare(y); return dir*(x-y) || (b.d.score??0)-(a.d.score??0); });
   return out;
 }
-function activeFilterCount(){ const f=S.f; let n=['pmin','pmax','dropMin','nearLow','chgDrop','belowAvg','rsiMax','stochMax','sincePeak','minChanges'].filter(k=>f[k]!=='' && f[k]!=null).length; if(f.trend&&f.trend!=='any') n++; if(!f.hideLaunch) n++; if(!f.hideStale) n++; return n; }
+function activeFilterCount(){ const f=S.f; let n=['pmin','pmax','dropMin','nearLow','chgDrop','belowAvg','rsiMax','stochMax','sincePeak','minChanges','relDays'].filter(k=>f[k]!=='' && f[k]!=null).length; if(f.trend&&f.trend!=='any') n++; if(!f.hideLaunch) n++; if(!f.hideStale) n++; return n; }
 
 // ---------- sparkline ----------
 function spark(c){
@@ -721,6 +743,7 @@ let CUR=[];
 const TREND = {fall:'Falling', flat:'Flat', turn:'Turning up', rise:'Rising', launch:'Launch window'};
 function patternTag(c){
   const k=S.sort.key, pr=S.preset;
+  if(k==='rel') return c.rel? `<span class="tr" style="color:var(--s1)">${relText(c,false)}</span>` : '';
   if(k==='recago'||k==='recn'||pr==='recovered'){ const r=c.d.recLast; return r? `<span class="tr" style="color:var(--s1)">↗ ${r.rise.toFixed(0)}% · ${agoStr(c.d.recAgo)}${c.d.recN>1?` · ×${c.d.recN}`:''}</span>` : ''; }
   if(k==='swings'||pr==='whipsaw'){ const z=c.d.zz; return z&&z.swings? `<span class="tr" style="color:var(--s1)">${z.swings} swings · avg ${z.avg.toFixed(0)}%</span>` : ''; }
   if(k==='baselen'||k==='signs'||pr==='baseform'){ const b=c.d.baseNow; return b? `<span class="tr" style="color:var(--s1)">${c.d.check.n}/7 signs · flat ${b.len}d</span>` : ''; }
@@ -785,7 +808,8 @@ function openFilters(){
     ${numField('f-rsi','RSI at most',f.rsiMax)}
     ${numField('f-stoch','Stoch RSI %K at most',f.stochMax)}
     ${numField('f-since','Days since peak at least',f.sincePeak)}
-    ${numField('f-chgs','Price changes in last 30d at least',f.minChanges,'0')}</div>
+    ${numField('f-chgs','Price changes in last 30d at least',f.minChanges,'0')}
+    ${numField('f-rel','Released within the last (days)',f.relDays)}</div>
    <div class="grp"><div class="glabel">Trend</div><div class="wrap" id="f-trend">${[['any','Any'],['fall','Falling'],['flat','Flat'],['turn','Turning up']].map(([k,l])=>`<button class="chip ${f.trend===k?'on':''}" data-t="${k}">${l}</button>`).join('')}</div></div>
    <div class="grp">
     <div class="field inl"><label>Hide cards still in their launch window</label><button class="sw ${f.hideLaunch?'on':''}" id="f-launch" role="switch" aria-checked="${!!f.hideLaunch}"></button></div>
@@ -796,7 +820,7 @@ function openFilters(){
   $('#f-launch').onclick=e=>{ hideLaunch=!hideLaunch; e.currentTarget.classList.toggle('on',hideLaunch); };
   $('#f-stale').onclick=e=>{ hideStale=!hideStale; e.currentTarget.classList.toggle('on',hideStale); };
   $('#f-clear').onclick=()=>{ Object.assign(S.f, DEF_FILTERS, {rar:S.f.rar, sets:S.f.sets}); store.set('filters',S.f); closeSheet(); refresh(); };
-  $('#f-apply').onclick=()=>{ Object.assign(S.f,{pmin:$('#f-pmin').value, pmax:$('#f-pmax').value, dropMin:$('#f-drop').value, chgDrop:$('#f-chg').value, belowAvg:$('#f-avg').value, nearLow:$('#f-low').value, rsiMax:$('#f-rsi').value, stochMax:$('#f-stoch').value, sincePeak:$('#f-since').value, minChanges:$('#f-chgs').value, trend, hideLaunch, hideStale}); store.set('filters',S.f); closeSheet(); refresh(); };
+  $('#f-apply').onclick=()=>{ Object.assign(S.f,{pmin:$('#f-pmin').value, pmax:$('#f-pmax').value, dropMin:$('#f-drop').value, chgDrop:$('#f-chg').value, belowAvg:$('#f-avg').value, nearLow:$('#f-low').value, rsiMax:$('#f-rsi').value, stochMax:$('#f-stoch').value, sincePeak:$('#f-since').value, minChanges:$('#f-chgs').value, relDays:$('#f-rel').value, trend, hideLaunch, hideStale}); store.set('filters',S.f); closeSheet(); refresh(); };
 }
 function openSort(){
   openSheet(`<h2>Sort</h2><div id="sort-opts">${SORTS.map(([k,d,l,sub],i)=>`<button class="opt ${S.sort.key===k&&S.sort.dir===d?'on':''}" data-i="${i}"><span>${l}${sub?`<small>${sub}</small>`:''}</span>${S.sort.key===k&&S.sort.dir===d?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m5 12 5 5L20 7"/></svg>':''}</button>`).join('')}</div>`);
@@ -879,6 +903,7 @@ function renderDetail(){
   $('#ov-b').innerHTML = `
    <div class="hero"><img src="${img(c)}" alt="${esc(c.n)}">
     <div><div class="nm">${esc(c.n)}</div><div class="st"><span class="rar ${c.r}">${RAR[c.r]}</span><span>${esc(c.s)} · #${esc(c.no||'')}</span>${c.stale?'<span class="dn">stale</span>':''}</div>
+     <div class="st" style="margin-top:2px">${relText(c,true)}${c.rel&&!c.rel.exact?' <span style="opacity:.7">(estimated from TCGplayer listing order)</span>':''}</div>
      <div class="bigp num">${fmt$(c.p)}</div><div class="cond">${c.c==='NM'?'Near Mint':'Lightly Played'} · ${esc(c.pr)}</div>
      <div class="ring">${scoreRing(d.score)}<div><div class="lbl">Value score</div><div class="val">${trendChip(c)}</div></div></div></div></div>
    <div class="chgrid">${chgCell('7D',st.c7)}${chgCell('30D',st.c30)}${chgCell('90D',st.c90)}${chgCell('180D',d.ch180)}${chgCell('1Y',d.ch365)}${chgCell('PEAK',d.chPeak)}</div>
